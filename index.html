@@ -202,7 +202,8 @@ nav.bottom button.active{color:var(--brand);font-weight:600}
           <label class="f">API Key</label>
           <div class="row"><input type="password" id="sKey" class="grow" placeholder="วาง API Key ที่นี่" autocomplete="off"><button class="btn line" id="btnShowKey" style="padding:10px">👁</button></div>
           <label class="f">ชื่อโมเดล</label>
-          <input type="text" id="sModel" placeholder="">
+          <div class="row"><input type="text" id="sModel" class="grow" placeholder="" list="modelList" autocomplete="off"><button class="btn line" id="btnFindModel" style="padding:10px;white-space:nowrap">🔍 หารุ่น</button></div>
+          <datalist id="modelList"></datalist>
           <div class="small muted" id="modelHint" style="margin-top:4px"></div>
           </div>
           <label class="f">ขนาดรูปสูงสุดที่ส่งให้ AI (พิกเซล ด้านยาว) — ยิ่งเล็กยิ่งประหยัด Token</label>
@@ -334,7 +335,7 @@ const DEFAULT_CATS = [
   {e:'📦',n:'อื่นๆ',c:'#64748b'},
 ];
 const DEFAULT_SET = {provider:'gemini',apiKey:'',model:'',maxDim:1024,budget:'',keepThumb:true,dupCheck:true,cats:DEFAULT_CATS};
-const MODEL_DEFAULT = {gemini:'gemini-2.5-flash',claude:'claude-haiku-5-5'};
+const MODEL_DEFAULT = {gemini:'',claude:'claude-haiku-5-5'};
 
 const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch { return d; } };
 let TX = load(KEY_TX, []);
@@ -519,6 +520,46 @@ function extractJSON(text){
   if (a < 0 || b < 0) throw new Error('AI ตอบไม่เป็น JSON');
   return JSON.parse(cleaned.slice(a, b+1));
 }
+/* ---------- Gemini: เลือกรุ่นอัตโนมัติ (Google เปลี่ยนชื่อรุ่นบ่อย) ---------- */
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const MODEL_GONE = /not found|not supported|is not available|deprecat|no longer|shut ?down|retired|limit: ?0\b|free.?tier/i;
+async function geminiGenerate(model, prompt, b64){
+  const j = await fetchJSON(`${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
+    method:'POST',
+    headers:{'Content-Type':'application/json','x-goog-api-key':SET.apiKey},
+    body: JSON.stringify({
+      contents:[{parts:[{text:prompt}, ...(b64?[{inline_data:{mime_type:'image/jpeg',data:b64}}]:[])]}],
+      generationConfig:{temperature:0, responseMimeType:'application/json'}
+    })
+  }, 'Gemini');
+  return (j.candidates?.[0]?.content?.parts || []).map(p=>p.text||'').join('');
+}
+async function listGeminiFlash(){
+  let all = [], token = '';
+  for (let page = 0; page < 5; page++) {
+    const j = await fetchJSON(`${GEMINI_BASE}/models?pageSize=200${token?'&pageToken='+encodeURIComponent(token):''}`, {headers:{'x-goog-api-key':SET.apiKey}}, 'Gemini');
+    all = all.concat(j.models || []); token = j.nextPageToken; if (!token) break;
+  }
+  const ver = n => { const m = n.match(/gemini-(\d+(?:\.\d+)?)/); return m ? parseFloat(m[1]) : 0; };
+  return all
+    .filter(m => (m.supportedGenerationMethods||[]).includes('generateContent'))
+    .map(m => m.name.replace(/^models\//,''))
+    .filter(n => /flash/.test(n) && !/tts|live|audio|image|embed|transcribe|thinking|robotics|computer|native/.test(n))
+    .sort((a,b) => (/latest/.test(b)-/latest/.test(a)) || (/preview|exp/.test(a)-/preview|exp/.test(b)) || (/lite/.test(a)-/lite/.test(b)) || (ver(b)-ver(a)) || a.localeCompare(b));
+}
+async function geminiAutoPick(skip){
+  const list = (await listGeminiFlash()).filter(n => n !== skip);
+  fillModelList(list);
+  if (!list.length) throw new Error('ไม่พบรุ่น Gemini Flash ที่คีย์นี้ใช้ได้');
+  let lastErr;
+  for (const m of list.slice(0, 6)) {
+    try { await geminiGenerate(m, 'ตอบเป็น JSON: {"ok":true}'); SET.model = m; saveSET(); const el = $('#sModel'); if (el) el.value = m; return m; }
+    catch (e) { lastErr = e; if (!MODEL_GONE.test(e.message) && !/quota|exhausted|429/i.test(e.message)) throw e; }
+  }
+  throw new Error('ทุกรุ่นที่ลองใช้ไม่ได้: ' + (lastErr?.message || ''));
+}
+function fillModelList(list){ const dl = $('#modelList'); if (dl) dl.innerHTML = list.map(n => `<option value="${esc(n)}">`).join(''); }
+
 /* Claude ภายในหน้า artifact (ไม่ต้องใช้ API Key) — ใช้ได้เมื่อเปิดแอปใน Claude เท่านั้น */
 let SAMPLE = null, DL = null, SAMPLE_IMG = false;
 function b64ToBlob(b64){ const bin = atob(b64), u = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) u[i]=bin.charCodeAt(i); return new Blob([u],{type:'image/jpeg'}); }
@@ -543,18 +584,19 @@ async function callAI(b64, prompt){
       throw new Error(m || e?.message || 'Claude ตอบไม่สำเร็จ');
     }
   }
-  const model = (SET.model || MODEL_DEFAULT[SET.provider] || '').trim();
   if (SET.provider === 'gemini') {
-    const j = await fetchJSON(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json','x-goog-api-key':SET.apiKey},
-      body: JSON.stringify({
-        contents:[{parts:[{text:prompt}, ...(b64?[{inline_data:{mime_type:'image/jpeg',data:b64}}]:[])]}],
-        generationConfig:{temperature:0, responseMimeType:'application/json'}
-      })
-    }, 'Gemini');
-    return (j.candidates?.[0]?.content?.parts || []).map(p=>p.text||'').join('');
+    // ยังไม่ได้ระบุรุ่น → ค้นหารุ่น Flash ที่ใช้ได้กับคีย์นี้อัตโนมัติ
+    if (!SET.model.trim()) await geminiAutoPick();
+    try { return await geminiGenerate(SET.model.trim(), prompt, b64); }
+    catch (e) {
+      // รุ่นถูกยกเลิก/ไม่มีโควตาฟรี → หารุ่นใหม่แล้วลองอีกครั้ง
+      if (!MODEL_GONE.test(e.message)) throw e;
+      const old = SET.model; await geminiAutoPick(old);
+      toast(`เปลี่ยนรุ่นจาก ${old} เป็น ${SET.model} อัตโนมัติ`, 3500);
+      return await geminiGenerate(SET.model, prompt, b64);
+    }
   }
+  const model = (SET.model || MODEL_DEFAULT[SET.provider] || '').trim();
   if (SET.provider === 'claude') {
     const content = [];
     if (b64) content.push({type:'image', source:{type:'base64', media_type:'image/jpeg', data:b64}});
@@ -806,7 +848,7 @@ function updateAIFields(){
     : 'โหมดนี้ใช้ได้เฉพาะเมื่อเปิดแอปใน Claude — ถ้าเปิดจากเว็บที่โฮสต์เอง ให้เลือก Gemini หรือ Claude API แล้วใส่ API Key';
   $('#sModel').placeholder = MODEL_DEFAULT[p] || '';
   $('#modelHint').innerHTML = p === 'gemini'
-    ? 'เว้นว่าง = ใช้ค่าเริ่มต้น · ขอ API Key ฟรีที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>'
+    ? 'เว้นว่าง = ระบบเลือกรุ่น Flash ที่ใช้ได้ให้อัตโนมัติ (หรือกด 🔍 หารุ่น) · ขอ API Key ฟรีที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>'
     : p === 'claude' ? 'เว้นว่าง = ใช้ค่าเริ่มต้น · ขอ API Key ที่ <a href="https://console.anthropic.com" target="_blank" rel="noopener">console.anthropic.com</a>' : '';
 }
 function saveSettingsFromUI(){
@@ -882,11 +924,19 @@ $('#sumMonth').onchange = renderSummary;
 $('#btnExportMonth').onclick = () => { const ym = $('#sumMonth').value || curMonth(); exportCSV(monthTx(ym), `slipbook-${ym}.csv`); };
 ['#sProvider','#sKey','#sModel','#sMaxDim','#sBudget','#sThumb','#sDup'].forEach(s => $(s).addEventListener('change', () => { saveSettingsFromUI(); if (s==='#sProvider') updateAIFields(); toast('บันทึกการตั้งค่าแล้ว', 1200); }));
 $('#btnShowKey').onclick = () => { const k = $('#sKey'); k.type = k.type === 'password' ? 'text' : 'password'; };
+$('#btnFindModel').onclick = async () => {
+  saveSettingsFromUI();
+  if (SET.provider !== 'gemini') { toast('ปุ่มนี้ใช้กับ Google Gemini'); return; }
+  if (!SET.apiKey) { toast('กรุณาใส่ API Key ก่อน'); return; }
+  loading(true, '🔍 กำลังหารุ่นที่ใช้ได้กับคีย์นี้…');
+  try { const m = await geminiAutoPick(); loading(false); toast(`✅ ใช้รุ่น ${m} ได้ — บันทึกแล้ว`, 4000); }
+  catch (e) { loading(false); toast('❌ ' + e.message, 6000); }
+};
 $('#btnTestAI').onclick = async () => {
   saveSettingsFromUI();
   if (!aiReady()) { toast(SET.provider === 'builtin' ? 'โหมดนี้ใช้ได้เฉพาะเมื่อเปิดแอปใน Claude' : 'กรุณาใส่ API Key ก่อน'); return; }
   loading(true, 'กำลังทดสอบการเชื่อมต่อ…');
-  try { const r = await callAI(null, 'ตอบเป็น JSON: {"ok":true}'); loading(false); extractJSON(r); toast('✅ เชื่อมต่อ AI สำเร็จ'); }
+  try { const r = await callAI(null, 'ตอบเป็น JSON: {"ok":true}'); loading(false); extractJSON(r); toast('✅ เชื่อมต่อ AI สำเร็จ' + (SET.provider==='gemini' ? ` (รุ่น ${SET.model})` : ''), 3500); }
   catch (e) { loading(false); toast('❌ ' + e.message, 5000); }
 };
 $('#catEditor').onclick = e => { const i = e.target.dataset.del; if (i === undefined) return; if (SET.cats.length <= 1) return; e.target.closest('.cat-edit').remove(); };
